@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.rememberScrollState
@@ -20,6 +21,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.SnapshotStateMap
@@ -32,8 +35,11 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.noma.vrchatosc.util.ErrorReporter
 import com.noma.vrchatosc.util.Metrics
+import com.noma.vrchatosc.ui.theme.VRChatOSCTheme
 import kotlinx.coroutines.delay
 
+
+private const val MESSAGES_SEP = ""
 
 class MainActivity : ComponentActivity() {
 
@@ -90,6 +96,13 @@ class MainActivity : ComponentActivity() {
         var port by remember { mutableStateOf(prefs.getString("port", getString(R.string.osc_default_port)) ?: getString(R.string.osc_default_port)) }
         var intervalSeconds by remember { mutableStateOf(prefs.getInt("interval", 5)) }
 
+        val savedMessages = prefs.getString("messages", "") ?: ""
+        val messages = remember {
+            mutableStateListOf<String>().apply {
+                addAll(if (savedMessages.isEmpty()) listOf("") else savedMessages.split(MESSAGES_SEP))
+            }
+        }
+
         val snackbarHostState = remember { SnackbarHostState() }
 
         // Live stats for preview
@@ -123,6 +136,14 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        var previewIndex by remember { mutableStateOf(0) }
+        LaunchedEffect(intervalSeconds) {
+            while (true) {
+                delay(intervalSeconds * 1000L)
+                if (messages.size > 1) previewIndex = (previewIndex + 1) % messages.size
+            }
+        }
+
         LaunchedEffect(Unit) {
             ErrorReporter.errorMessage.collect { error ->
                 error?.let { snackbarHostState.showSnackbar(message = it, actionLabel = "Dismiss") }
@@ -139,6 +160,11 @@ class MainActivity : ComponentActivity() {
         }
 
         // Persist reactively
+        LaunchedEffect(Unit) {
+            snapshotFlow { messages.toList() }.collect { list ->
+                prefs.edit().putString("messages", list.joinToString(MESSAGES_SEP)).apply()
+            }
+        }
         LaunchedEffect(host) { prefs.edit().putString("host", host).apply() }
         LaunchedEffect(port) { prefs.edit().putString("port", port).apply() }
         LaunchedEffect(intervalSeconds) { prefs.edit().putInt("interval", intervalSeconds).apply() }
@@ -148,7 +174,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        MaterialTheme {
+        VRChatOSCTheme {
             Box(modifier = Modifier.fillMaxSize()) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -158,6 +184,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
+                            .imePadding()
                             .padding(horizontal = 24.dp, vertical = 48.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
@@ -205,6 +232,48 @@ class MainActivity : ComponentActivity() {
                         }
 
                         Spacer(modifier = Modifier.height(24.dp))
+
+                        // ── Custom Messages ──────────────────────────────────
+                        SectionLabel("Custom Messages  —  cycles each interval")
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        messages.forEachIndexed { index, msg ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = msg,
+                                    onValueChange = { messages[index] = it },
+                                    placeholder = { Text("Message ${index + 1}") },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                if (messages.size > 1) {
+                                    IconButton(onClick = { messages.removeAt(index) }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Remove",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+
+                        TextButton(
+                            onClick = { messages.add("") },
+                            modifier = Modifier.align(Alignment.Start)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add message")
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
 
                         // ── Metrics ──────────────────────────────────────────
                         SectionLabel("Metrics")
@@ -262,11 +331,18 @@ class MainActivity : ComponentActivity() {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             SectionLabel("Live Preview")
-
+                            if (messages.size > 1 && selectedOptions.getOrDefault("Custom Message", false)) {
+                                Text(
+                                    text = "msg ${previewIndex + 1}/${messages.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.height(8.dp))
 
                         val previewText = oscPreview(
+                            currentMessage = messages.getOrElse(previewIndex) { "" },
                             selectedOptions = selectedOptions,
                             txSpeed = txSpeed,
                             rxSpeed = rxSpeed,
@@ -307,6 +383,7 @@ class MainActivity : ComponentActivity() {
                                         this@MainActivity,
                                         Intent(this@MainActivity, OscService::class.java).apply {
                                             action = OscService.ACTION_START
+                                                        putStringArrayListExtra(OscService.EXTRA_MESSAGES, ArrayList(messages.filter { it.isNotBlank() }))
                 putStringArrayListExtra(OscService.EXTRA_SELECTED_OPTIONS, ArrayList(selectedList))
                                             putExtra(OscService.EXTRA_DESTINATION, "$host:$port")
                                             putExtra(OscService.EXTRA_INTERVAL, intervalSeconds * 1000L)
@@ -371,6 +448,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun oscPreview(
+        currentMessage: String,
         selectedOptions: Map<String, Boolean>,
         txSpeed: Long,
         rxSpeed: Long,
@@ -386,12 +464,13 @@ class MainActivity : ComponentActivity() {
                 val value = when (option) {
                     "My Time" -> Metrics.currentTime()
                     "Time Played" -> Metrics.elapsed(elapsedMillis)
+                    "Custom Message" -> currentMessage.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                     "Recording" -> "🔴"
                     "RAM Usage" -> Metrics.ram(memInfo.totalMem - memInfo.availMem, memInfo.totalMem)
                     "Network Speed" -> Metrics.network(txSpeed, rxSpeed)
                     else -> return@mapNotNull null
                 }
-                "| $option: $value |"
+                if (option == "Custom Message") "| $value |" else "| $option: $value |"
             }
             .joinToString("\n")
     }
