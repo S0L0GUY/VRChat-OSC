@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.TrafficStats
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
@@ -13,7 +14,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.rememberScrollState
@@ -37,6 +37,9 @@ import com.noma.vrchatosc.util.ErrorReporter
 import com.noma.vrchatosc.util.Metrics
 import com.noma.vrchatosc.ui.theme.VRChatOSCTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import java.io.RandomAccessFile
+import java.util.ArrayList
 
 
 private const val MESSAGES_SEP = ""
@@ -44,13 +47,8 @@ private const val MESSAGES_SEP = ""
 class MainActivity : ComponentActivity() {
 
     private val appOpenTime = android.os.SystemClock.elapsedRealtime()
-    private val _notificationPermissionRequested = mutableStateOf(false)
     private val _notificationPermissionGranted = mutableStateOf(false)
     private val _isServiceRunning = mutableStateOf(false)
-
-    var notificationPermissionRequested: Boolean
-        get() = _notificationPermissionRequested.value
-        set(value) { _notificationPermissionRequested.value = value }
 
     var notificationPermissionGranted: Boolean
         get() = _notificationPermissionGranted.value
@@ -60,22 +58,22 @@ class MainActivity : ComponentActivity() {
         get() = _isServiceRunning.value
         set(value) { _isServiceRunning.value = value }
 
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        notificationPermissionGranted = isGranted
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         isServiceRunning = isOscServiceRunning()
 
-        if (!notificationPermissionRequested) {
-            notificationPermissionRequested = true
-            val permission = Manifest.permission.POST_NOTIFICATIONS
-            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
-                val launcher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-                    notificationPermissionGranted = granted
-                }
-                launcher.launch(permission)
-            } else {
-                notificationPermissionGranted = true
-            }
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissionLauncher.launch(permission)
+        } else {
+            notificationPermissionGranted = true
         }
 
         setContent { VRCOSCApp() }
@@ -108,6 +106,7 @@ class MainActivity : ComponentActivity() {
         // Live stats for preview
         var txSpeed by remember { mutableStateOf(0L) }
         var rxSpeed by remember { mutableStateOf(0L) }
+        var cpuUsage by remember { mutableStateOf(0.0) }
         var elapsedMillis by remember { mutableStateOf(0L) }
 
         // 1-second ticker: updates clock, elapsed time, CPU, and network in the preview
@@ -115,6 +114,23 @@ class MainActivity : ComponentActivity() {
             var lastTx = TrafficStats.getTotalTxBytes()
             var lastRx = TrafficStats.getTotalRxBytes()
             var lastTime = SystemClock.elapsedRealtime()
+
+            fun readCpuTick(): Pair<Long, Long> {
+                return try {
+                    val reader = RandomAccessFile("/proc/stat", "r")
+                    val line = reader.readLine()
+                    reader.close()
+                    if (line == null) return Pair(0L, 0L)
+                    val parts = line.split("\\s+".toRegex())
+                    val idle = parts[4].toLong()
+                    val total = parts.drop(1).filter { it.isNotEmpty() }.sumOf { it.toLong() }
+                    Pair(idle, total)
+                } catch (e: Exception) {
+                    Pair(0L, 0L)
+                }
+            }
+
+            var lastCpu = readCpuTick()
 
             while (true) {
                 delay(1000)
@@ -129,6 +145,12 @@ class MainActivity : ComponentActivity() {
                 if (dt > 0) {
                     txSpeed = ((tx - lastTx) / dt).toLong().coerceAtLeast(0L)
                     rxSpeed = ((rx - lastRx) / dt).toLong().coerceAtLeast(0L)
+
+                    val currentCpu = readCpuTick()
+                    val idleDiff = currentCpu.first - lastCpu.first
+                    val totalDiff = currentCpu.second - lastCpu.second
+                    cpuUsage = if (totalDiff > 0) 1.0 - (idleDiff.toDouble() / totalDiff) else 0.0
+                    lastCpu = currentCpu
                 }
                 lastTx = tx
                 lastRx = rx
@@ -346,6 +368,7 @@ class MainActivity : ComponentActivity() {
                             selectedOptions = selectedOptions,
                             txSpeed = txSpeed,
                             rxSpeed = rxSpeed,
+                            cpuUsage = cpuUsage,
                             elapsedMillis = elapsedMillis
                         )
                         Box(
@@ -383,8 +406,8 @@ class MainActivity : ComponentActivity() {
                                         this@MainActivity,
                                         Intent(this@MainActivity, OscService::class.java).apply {
                                             action = OscService.ACTION_START
-                                                        putStringArrayListExtra(OscService.EXTRA_MESSAGES, ArrayList(messages.filter { it.isNotBlank() }))
-                putStringArrayListExtra(OscService.EXTRA_SELECTED_OPTIONS, ArrayList(selectedList))
+                                            putStringArrayListExtra(OscService.EXTRA_MESSAGES, ArrayList(messages.filter { it.isNotBlank() }))
+                                            putStringArrayListExtra(OscService.EXTRA_SELECTED_OPTIONS, ArrayList(selectedList))
                                             putExtra(OscService.EXTRA_DESTINATION, "$host:$port")
                                             putExtra(OscService.EXTRA_INTERVAL, intervalSeconds * 1000L)
                                             putExtra(OscService.EXTRA_APP_OPEN_TIME, appOpenTime)
@@ -452,6 +475,7 @@ class MainActivity : ComponentActivity() {
         selectedOptions: Map<String, Boolean>,
         txSpeed: Long,
         rxSpeed: Long,
+        cpuUsage: Double,
         elapsedMillis: Long
     ): String {
         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -468,6 +492,7 @@ class MainActivity : ComponentActivity() {
                     "Recording" -> "🔴"
                     "RAM Usage" -> Metrics.ram(memInfo.totalMem - memInfo.availMem, memInfo.totalMem)
                     "Network Speed" -> Metrics.network(txSpeed, rxSpeed)
+                    "CPU Usage" -> String.format("%.1f%%", cpuUsage * 100)
                     else -> return@mapNotNull null
                 }
                 if (option == "Custom Message") "| $value |" else "| $option: $value |"
